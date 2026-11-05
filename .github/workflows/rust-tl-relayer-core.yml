@@ -3,7 +3,7 @@ on:
   pull_request:
     paths: ['rust/tl-relayer-core/**', '.github/workflows/rust-tl-relayer-core.yml']
   push:
-    branches: [main]
+    branches: [main, feat/rust-port]
     paths: ['rust/tl-relayer-core/**', '.github/workflows/rust-tl-relayer-core.yml']
   workflow_dispatch:
 permissions:
