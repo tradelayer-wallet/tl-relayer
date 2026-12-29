@@ -17,6 +17,7 @@ use crate::network::Network;
 use crate::utxo::Utxo;
 use bitcoin::absolute::LockTime;
 use bitcoin::script::PushBytesBuf;
+use bitcoin::sighash::{EcdsaSighashType, TapSighashType};
 use bitcoin::transaction::Version;
 use bitcoin::{Amount as BAmount, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut};
 use bitcoin::{WScriptHash, Witness};
@@ -162,6 +163,9 @@ fn classify_input(u: &Utxo, network: Network) -> Result<InKind> {
             .witness_script
             .as_ref()
             .ok_or(Error::UnsupportedInputScript)?;
+        if ws.is_empty() || ws.len() > crate::utxo::MAX_SCRIPT_BYTES {
+            return Err(Error::UnsupportedInputScript);
+        }
         let expect = ScriptBuf::new_p2wsh(&WScriptHash::from(ws.as_script()));
         if &expect != s {
             return Err(Error::UnsupportedInputScript);
@@ -476,6 +480,7 @@ fn assemble_psbt(inputs: &[Utxo], outputs: &[OutputSpec]) -> Result<Psbt> {
 fn check_invariants(tx: &UnsignedTx, plan: &BuildPlan<'_>) -> Result<()> {
     let total_in = tx.total_in()?;
     let total_out = tx.total_out()?;
+    total_out.check_money(plan.from.network)?;
     let rebuilt = total_out.checked_add(tx.fee)?;
     if rebuilt != total_in {
         return Err(Error::Psbt("conservation violated".into()));
@@ -517,9 +522,12 @@ pub struct AuditReport {
     pub fee: Amount,
 }
 
-/// Parse and audit a PSBT before signing: every input must carry its funding
-/// output, every output must pay the wallet, an approved recipient, or be a
-/// zero-value data output, and the implied fee must be within bounds.
+/// Parse and audit a PSBT before signing: every input must carry its verified
+/// funding output (native segwit for `witness_utxo`-only inputs, or verified
+/// `non_witness_utxo` for legacy inputs, matching if both are present), use
+/// `SIGHASH_ALL`, and spend distinct outpoints; every output must pay the
+/// wallet, an approved recipient, or be a zero-value data output, and the
+/// implied fee must be within bounds.
 pub fn audit_psbt(bytes: &[u8], rules: &AuditRules<'_>) -> Result<AuditReport> {
     if bytes.len() > MAX_PSBT_BYTES {
         return Err(Error::TooLarge {
@@ -528,25 +536,83 @@ pub fn audit_psbt(bytes: &[u8], rules: &AuditRules<'_>) -> Result<AuditReport> {
         });
     }
     let psbt = Psbt::deserialize(bytes).map_err(|e| Error::Psbt(e.to_string()))?;
+    if psbt.unsigned_tx.input.is_empty() {
+        return Err(Error::InvalidField("psbt has no inputs"));
+    }
+    if psbt.inputs.len() > MAX_INPUTS {
+        return Err(Error::TooMany {
+            what: "inputs",
+            max: MAX_INPUTS,
+        });
+    }
+    if psbt.unsigned_tx.output.is_empty() {
+        return Err(Error::InvalidField("psbt has no outputs"));
+    }
+    let mut seen_outpoints = BTreeSet::new();
     let mut total_in = Amount::ZERO;
     for (i, inp) in psbt.inputs.iter().enumerate() {
-        let vout = psbt.unsigned_tx.input[i].previous_output.vout as usize;
-        let v = if let Some(w) = &inp.witness_utxo {
-            w.value.to_sat()
-        } else if let Some(prev) = &inp.non_witness_utxo {
-            let want = psbt.unsigned_tx.input[i].previous_output.txid;
-            if prev.compute_txid() != want {
+        let outpoint = psbt.unsigned_tx.input[i].previous_output;
+        if !seen_outpoints.insert(outpoint) {
+            return Err(Error::DuplicateOutpoint);
+        }
+        let vout = outpoint.vout as usize;
+        let prev_out = match &inp.non_witness_utxo {
+            Some(prev) => {
+                if prev.compute_txid() != outpoint.txid {
+                    return Err(Error::InputNotVerified);
+                }
+                Some(prev.output.get(vout).ok_or(Error::InputNotVerified)?)
+            }
+            None => None,
+        };
+        let funding_out = match (&inp.witness_utxo, prev_out) {
+            (Some(w), Some(p)) => {
+                if w != p {
+                    return Err(Error::InputNotVerified);
+                }
+                w
+            }
+            (Some(w), None) => {
+                // Without `non_witness_utxo`, only native SegWit scripts commit to the input
+                // amount in the sighash; trusting `witness_utxo` on legacy/P2SH scripts allows
+                // fee-inflation attacks (CVE-2020-14199).
+                let s = &w.script_pubkey;
+                if !(s.is_p2wpkh() || s.is_p2wsh() || s.is_p2tr()) {
+                    return Err(Error::InputNotVerified);
+                }
+                w
+            }
+            (None, Some(p)) => p,
+            (None, None) => return Err(Error::InputNotVerified),
+        };
+        if let Some(ws) = &inp.witness_script {
+            if ws.is_empty() || ws.len() > crate::utxo::MAX_SCRIPT_BYTES {
                 return Err(Error::InputNotVerified);
             }
-            prev.output
-                .get(vout)
-                .ok_or(Error::InputNotVerified)?
-                .value
-                .to_sat()
-        } else {
-            return Err(Error::InputNotVerified);
-        };
-        total_in = total_in.checked_add(Amount::from_sat(v))?;
+            let expected_p2wsh = ScriptBuf::new_p2wsh(&WScriptHash::from(ws.as_script()));
+            let p2wsh_ok = funding_out.script_pubkey == expected_p2wsh
+                || inp.redeem_script.as_ref().is_some_and(|rs| {
+                    *rs == expected_p2wsh
+                        && funding_out.script_pubkey == ScriptBuf::new_p2sh(&rs.script_hash())
+                });
+            if !p2wsh_ok {
+                return Err(Error::InputNotVerified);
+            }
+        }
+        if let Some(st) = inp.sighash_type {
+            let sighash_ok = if funding_out.script_pubkey.is_p2tr() {
+                matches!(
+                    st.taproot_hash_ty(),
+                    Ok(TapSighashType::Default | TapSighashType::All)
+                )
+            } else {
+                matches!(st.ecdsa_hash_ty(), Ok(EcdsaSighashType::All))
+            };
+            if !sighash_ok {
+                return Err(Error::Psbt("unsupported sighash type".into()));
+            }
+        }
+        total_in = total_in.checked_add(Amount::from_sat(funding_out.value.to_sat()))?;
     }
     let mut total_out = Amount::ZERO;
     for o in &psbt.unsigned_tx.output {

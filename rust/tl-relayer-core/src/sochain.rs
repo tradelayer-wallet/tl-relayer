@@ -79,6 +79,9 @@ fn map_output(item: &Value, address: &DecodedAddress) -> Result<Utxo> {
     if amount == Amount::ZERO {
         return Err(Error::ExternalSource("zero value"));
     }
+    amount
+        .check_money(address.network)
+        .map_err(|_| Error::ExternalSource("value exceeds chain maximum"))?;
     let confirmations = match o.get("confirmations") {
         Some(c) if !c.is_null() => c
             .as_u64()

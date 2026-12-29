@@ -146,7 +146,8 @@ fn entry_to_json(e: &Entry) -> Value {
     Value::Object(m)
 }
 
-/// Validated decimal text for token amounts: digits with up to eight decimals.
+/// Validated canonical JSON decimal text for token amounts: digits with up to
+/// eight decimals (no trailing dot, no leading zeros like `01`).
 pub fn decimal_text(v: &Value) -> Option<String> {
     let s = match v {
         Value::Number(n) => n.to_string(),
@@ -154,13 +155,14 @@ pub fn decimal_text(v: &Value) -> Option<String> {
         Value::Null => "0".to_string(),
         _ => return None,
     };
-    let (int, frac) = match s.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (s.as_str(), ""),
+    let (int, frac, has_dot) = match s.split_once('.') {
+        Some((i, f)) => (i, f, true),
+        None => (s.as_str(), "", false),
     };
     let ok = !int.is_empty()
         && int.len() <= 20
-        && frac.len() <= 8
+        && !(int.len() > 1 && int.starts_with('0'))
+        && (!has_dot || (!frac.is_empty() && frac.len() <= 8))
         && int.bytes().all(|b| b.is_ascii_digit())
         && frac.bytes().all(|b| b.is_ascii_digit());
     ok.then_some(s)
@@ -200,17 +202,23 @@ pub fn decode(
         return Ok((State::default(), LoadReport::default()));
     }
     let doc: Value = serde_json::from_str(text).map_err(|e| Error::Persist(e.to_string()))?;
-    let mut report = LoadReport::default();
-    if let Some(n) = doc.get("network").and_then(Value::as_str) {
-        let found = Network::parse(n)?;
-        if found != network {
-            return Err(Error::NetworkMismatch {
-                expected: network.legacy_code().into(),
-                found: found.legacy_code().into(),
-            });
+    let mut report = LoadReport {
+        legacy_format: doc.get("version").and_then(Value::as_u64) != Some(FORMAT_VERSION),
+        ..Default::default()
+    };
+    match doc.get("network") {
+        Some(Value::String(n)) => {
+            let found = Network::parse(n)?;
+            if found != network {
+                return Err(Error::NetworkMismatch {
+                    expected: network.legacy_code().into(),
+                    found: found.legacy_code().into(),
+                });
+            }
         }
+        None | Some(Value::Null) if report.legacy_format => {}
+        _ => return Err(Error::InvalidNetwork("missing or invalid network".into())),
     }
-    report.legacy_format = doc.get("version").and_then(Value::as_u64) != Some(FORMAT_VERSION);
     let items = doc
         .as_array()
         .or_else(|| doc.get("entries").and_then(Value::as_array))
@@ -222,10 +230,10 @@ pub fn decode(
             continue;
         }
         match entry_from_json(item, network, limits, policy, now) {
-            Some(e) => {
+            Some(e) if !st.entries.contains_key(&e.address) => {
                 st.entries.insert(e.address.clone(), e);
             }
-            None => report.dropped_invalid += 1,
+            _ => report.dropped_invalid += 1,
         }
     }
     report.loaded = st.entries.len();
@@ -240,22 +248,37 @@ pub fn decode(
                 let Some(payload) = v.get("payload") else {
                     continue;
                 };
-                if key.is_empty() || key.len() > 64 {
+                if key.is_empty()
+                    || key.len() > 64
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
                     continue;
                 }
-                if payload.to_string().len() > limits.max_payload_bytes {
+                if crate::rpc::json_exceeds_bytes(payload, limits.max_payload_bytes) {
                     continue;
                 }
+                let summary = v
+                    .get("summary")
+                    .filter(|s| {
+                        s.is_object()
+                            && !crate::rpc::json_exceeds_bytes(s, limits.max_payload_bytes)
+                    })
+                    .cloned();
                 st.trade_layer.insert(
                     key,
                     MethodSnapshot {
                         updated_at: as_u64(v.get("updatedAt")).unwrap_or(now),
                         route: opt_text(v.get("route"), limits.max_text),
                         address: opt_text(v.get("address"), limits.max_text),
-                        provider_node_id: opt_text(v.get("providerNodeId"), limits.max_text),
+                        provider_node_id: v
+                            .get("providerNodeId")
+                            .and_then(Value::as_str)
+                            .and_then(sanitize_node_id),
                         network: opt_text(v.get("network"), limits.max_text),
                         source_endpoint: opt_text(v.get("sourceEndpoint"), limits.max_text),
-                        summary: v.get("summary").cloned().filter(Value::is_object),
+                        summary,
                         payload: payload.clone(),
                     },
                 );

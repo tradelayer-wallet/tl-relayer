@@ -194,7 +194,13 @@ pub struct AttestationService<I: IpIntel, C: Clock> {
 }
 
 impl<I: IpIntel, C: Clock> AttestationService<I, C> {
-    pub fn new(cfg: AttestationConfig, intel: I, clock: C) -> Self {
+    pub fn new(mut cfg: AttestationConfig, intel: I, clock: C) -> Self {
+        cfg.banned_countries = cfg
+            .banned_countries
+            .into_iter()
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty())
+            .collect();
         AttestationService {
             cfg,
             intel,
@@ -229,6 +235,9 @@ impl<I: IpIntel, C: Clock> AttestationService<I, C> {
     }
 
     fn insert(&mut self, ip: String, expires: u64, r: IpAttestation) {
+        if self.cfg.max_cache_entries == 0 {
+            return;
+        }
         let now = self.clock.now_ms();
         if self.cache.len() >= self.cfg.max_cache_entries {
             self.cache.retain(|_, (e, _)| *e > now);
@@ -378,10 +387,9 @@ pub fn client_ip(
             }
         }
         if let Some(x) = headers.get("x-forwarded-for") {
-            let parts: Vec<&str> = x.split(',').map(str::trim).collect();
             let hops = policy.xff_trusted_hops.max(1);
-            if parts.len() >= hops {
-                if let Ok(ip) = normalize_ip(parts[parts.len() - hops]) {
+            if let Some(part) = x.rsplit(',').nth(hops - 1) {
+                if let Ok(ip) = normalize_ip(part) {
                     return Some(ip);
                 }
             }

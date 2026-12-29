@@ -10,8 +10,8 @@ use crate::money::Amount;
 use crate::network::Network;
 use crate::ports::{Clock, ExternalUtxoSource, OutpointOracle, RegistryStore, RpcTransport};
 use crate::registry::{
-    clip_text, rescan_start_height, sanitize_node_id, validate_account, Account, Limits,
-    MethodSnapshot, RegisterOpts, Registry, ScanState, SnapshotInput, TokenBalance,
+    canon, clip_text, rescan_start_height, sanitize_node_id, validate_account, Account, Entry,
+    Limits, MethodSnapshot, RegisterOpts, Registry, ScanState, SnapshotInput, TokenBalance,
 };
 use crate::rpc::{
     CallOpts, GatewayHooks, InternalMethod, PublicMethod, RoutedMethod, Router, RpcEvent,
@@ -133,6 +133,10 @@ fn to_error(f: RpcFailure) -> Error {
     }
 }
 
+fn can_read_entry(ctx: &AuthContext, e: &Entry) -> bool {
+    ctx.has(Capability::ReadAll) || ctx.principal().is_some_and(|p| e.owner.as_ref() == Some(p))
+}
+
 fn coin_json(a: Amount) -> Value {
     serde_json::from_str(&a.to_coin_string()).unwrap_or(Value::Null)
 }
@@ -204,8 +208,21 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
     /// reach a provider), then the provider is called, then the outcome is
     /// recorded. A provider already confirmed for this pair is not called again.
     pub fn import_pubkey(&mut self, ctx: &AuthContext, acct: &Account) -> Result<ImportOutcome> {
-        ctx.require(Capability::Register)?;
+        let caller = ctx.require(Capability::Register)?;
         let (dec, pk_hex) = validate_account(self.net(), self.registry.policy(), acct)?;
+        if let Some(e) = self.registry.entry(&dec.text) {
+            if e.pubkey != pk_hex {
+                return Err(Error::PubkeyConflict);
+            }
+            if !ctx.has(Capability::Admin) && e.owner.as_ref() != Some(caller) {
+                return Ok(ImportOutcome {
+                    address: dec.text,
+                    imported: false,
+                    skipped: true,
+                    error: None,
+                });
+            }
+        }
         let already = self
             .registry
             .entry(&dec.text)
@@ -284,7 +301,7 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
         let mut seen = BTreeSet::new();
         for a in accounts {
             let key = (
-                a.address.trim().to_string(),
+                canon(self.net(), &a.address),
                 a.pubkey.trim().to_ascii_lowercase(),
             );
             if !seen.insert(key) {
@@ -366,6 +383,11 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
         ctx.require(Capability::Register)?;
         self.check_network(network)?;
         let dec = decode_address(address.trim(), self.net())?;
+        if let Some(e) = self.registry.entry(&dec.text) {
+            if !can_read_entry(ctx, e) {
+                return Err(Error::NotFound);
+            }
+        }
         let pk = match pubkey.map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) => p.to_string(),
             None => self
@@ -510,8 +532,16 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
     pub fn balance(&mut self, ctx: &AuthContext, address: &str) -> Result<BalanceReply> {
         ctx.require(Capability::Register)?;
         let dec = decode_address(address.trim(), self.net())?;
+        let visible_entry = self
+            .registry
+            .entry(&dec.text)
+            .is_some_and(|e| can_read_entry(ctx, e));
         let opts = CallOpts {
-            preferred_provider_node_id: self.preferred_provider(&dec.text),
+            preferred_provider_node_id: if visible_entry {
+                self.preferred_provider(&dec.text)
+            } else {
+                None
+            },
             timeout_ms: None,
         };
         let res = self.router.call(
@@ -529,7 +559,7 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
                     });
                 }
                 let rows: Vec<TokenBalance> = arr.iter().filter_map(token_balance).collect();
-                if self.registry.entry(&dec.text).is_some() {
+                if visible_entry {
                     let max = self.registry.limits().max_tokens;
                     let rows: Vec<TokenBalance> = rows.into_iter().take(max).collect();
                     let _ = self.registry.record_token_snapshot(
@@ -548,20 +578,22 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
             }
             Err(f) => {
                 let now = self.registry.now();
-                if let Some(t) = self
-                    .registry
-                    .entry(&dec.text)
-                    .and_then(|e| e.token_snapshot.as_ref())
-                {
-                    if !t.balances.is_empty()
-                        && now.saturating_sub(t.updated_at) <= self.cfg.snapshot_max_age_ms
+                if visible_entry {
+                    if let Some(t) = self
+                        .registry
+                        .entry(&dec.text)
+                        .and_then(|e| e.token_snapshot.as_ref())
                     {
-                        let rows = t.balances.iter().map(balance_json).collect();
-                        return Ok(BalanceReply {
-                            balances: rows,
-                            from_cache: true,
-                            cached_at: Some(t.updated_at),
-                        });
+                        if !t.balances.is_empty()
+                            && now.saturating_sub(t.updated_at) <= self.cfg.snapshot_max_age_ms
+                        {
+                            let rows = t.balances.iter().map(balance_json).collect();
+                            return Ok(BalanceReply {
+                                balances: rows,
+                                from_cache: true,
+                                cached_at: Some(t.updated_at),
+                            });
+                        }
                     }
                 }
                 Err(to_error(f))
@@ -706,6 +738,11 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
         self.check_network(Some(&req.network))?;
         let from = decode_address(&req.from_address, self.net())?;
         let to = decode_address(&req.to_address, self.net())?;
+        if let Some(e) = self.registry.entry(&from.text) {
+            if !can_read_entry(ctx, e) {
+                return Err(Error::NotFound);
+            }
+        }
         let pubkey = req
             .from_pubkey
             .clone()
@@ -752,6 +789,17 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
         self.check_network(Some(&req.network))?;
         let buyer = decode_address(&req.buyer_address, self.net())?;
         let seller = decode_address(&req.seller_address, self.net())?;
+        if let Some(e) = self.registry.entry(&buyer.text) {
+            if !can_read_entry(ctx, e) {
+                return Err(Error::NotFound);
+            }
+        }
+        if req.commit_utxos.len() > tx::MAX_INPUTS {
+            return Err(Error::TooMany {
+                what: "inputs",
+                max: tx::MAX_INPUTS,
+            });
+        }
         let pubkey = req
             .buyer_pubkey
             .clone()
@@ -767,6 +815,9 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
                 .unspent_output(&c.outpoint)
                 .map_err(|_| Error::InputNotVerified)?
                 .ok_or(Error::InputNotVerified)?;
+            if out.amount_sat == 0 || out.script_pubkey.is_empty() {
+                return Err(Error::InputNotVerified);
+            }
             let script = ScriptBuf::from_bytes(out.script_pubkey);
             let witness_script = match &c.redeem_script {
                 Some(ws) => {
@@ -794,6 +845,10 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
             .collect();
         if !req.inputs.is_empty() {
             let wanted: BTreeSet<OutPoint> = req.inputs.iter().copied().collect();
+            let have: BTreeSet<OutPoint> = candidates.iter().map(|u| u.outpoint).collect();
+            if !wanted.is_subset(&have) {
+                return Err(Error::InputNotVerified);
+            }
             candidates.retain(|u| wanted.contains(&u.outpoint));
         }
         tx::build_unsigned(&BuildPlan {
@@ -813,12 +868,22 @@ impl<S: RegistryStore, C: Clock, T: RpcTransport> WatchOnlyService<S, C, T> {
     pub fn broadcast(&mut self, ctx: &AuthContext, raw_hex: &str) -> Result<Value> {
         ctx.require(Capability::Register)?;
         let tx = parse_raw_tx(raw_hex)?;
-        if tx
-            .input
-            .iter()
-            .any(|i| i.script_sig.is_empty() && i.witness.is_empty())
-        {
-            return Err(Error::InvalidField("transaction is not fully signed"));
+        if tx.input.is_empty() || tx.output.is_empty() {
+            return Err(Error::InvalidField("transaction has no inputs or outputs"));
+        }
+        let mut seen = BTreeSet::new();
+        for inp in &tx.input {
+            if !seen.insert(inp.previous_output) {
+                return Err(Error::DuplicateOutpoint);
+            }
+            if inp.script_sig.is_empty() && inp.witness.is_empty() {
+                return Err(Error::InvalidField("transaction is not fully signed"));
+            }
+        }
+        let mut total_out = Amount::ZERO;
+        for out in &tx.output {
+            let a = Amount::from_sat(out.value.to_sat()).check_money(self.net())?;
+            total_out = total_out.checked_add(a)?.check_money(self.net())?;
         }
         let ok = self
             .router
