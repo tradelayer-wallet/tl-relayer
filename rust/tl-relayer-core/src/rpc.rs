@@ -102,6 +102,43 @@ pub const MAX_PARAMS_BYTES: usize = 16 * 1024;
 pub const MAX_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_ERROR_CHARS: usize = 512;
 
+struct BoundedWriter {
+    limit: usize,
+    written: usize,
+}
+
+impl std::io::Write for BoundedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(std::io::Error::other("limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns true if the compact JSON serialization of `v` exceeds `max` bytes,
+/// aborting immediately without allocating the serialized string.
+pub(crate) fn json_exceeds_bytes(v: &Value, max: usize) -> bool {
+    let mut w = BoundedWriter {
+        limit: max,
+        written: 0,
+    };
+    serde_json::to_writer(&mut w, v).is_err()
+}
+
+fn slice_json_exceeds_bytes(params: &[Value], max: usize) -> bool {
+    let mut w = BoundedWriter {
+        limit: max,
+        written: 0,
+    };
+    serde_json::to_writer(&mut w, params).is_err()
+}
+
 /// `normalizeRpcMethod`: `String(method || '').trim().toLowerCase()`.
 pub fn normalize_method(m: &str) -> String {
     m.trim().to_lowercase()
@@ -546,9 +583,7 @@ impl<T: RpcTransport> Gateway<T> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if params.len() > MAX_PARAMS
-            || Value::Array(params.clone()).to_string().len() > MAX_PARAMS_BYTES
-        {
+        if params.len() > MAX_PARAMS || slice_json_exceeds_bytes(&params, MAX_PARAMS_BYTES) {
             return Err(coded(
                 400,
                 "BAD_RPC_REQUEST",
@@ -782,16 +817,15 @@ impl<T: RpcTransport> Gateway<T> {
                 )
             }
         };
-        if let Some(s) = body.get("service").and_then(Value::as_str) {
-            if s != self.router.service {
-                return coded(400, "BAD_RPC_REQUEST", "service is fixed by configuration");
-            }
+        match body.get("service") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s == &self.router.service => {}
+            _ => return coded(400, "BAD_RPC_REQUEST", "service is fixed by configuration"),
         }
-        if let Some(net) = body.get("network").and_then(Value::as_str) {
-            match Network::parse(net) {
-                Ok(parsed) if parsed == self.router.network => {}
-                _ => return coded(400, "NETWORK_MISMATCH", "network is fixed by configuration"),
-            }
+        match body.get("network") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(net)) if Network::parse(net).ok() == Some(self.router.network) => {}
+            _ => return coded(400, "NETWORK_MISMATCH", "network is fixed by configuration"),
         }
         let params = match body.get("params") {
             Some(Value::Array(a)) => a.clone(),
@@ -802,9 +836,7 @@ impl<T: RpcTransport> Gateway<T> {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        if params.len() > MAX_PARAMS
-            || Value::Array(params.clone()).to_string().len() > MAX_PARAMS_BYTES
-        {
+        if params.len() > MAX_PARAMS || slice_json_exceeds_bytes(&params, MAX_PARAMS_BYTES) {
             return coded(400, "BAD_RPC_REQUEST", "Too many or too large params");
         }
         let timeout = match body.get("timeoutMs") {
@@ -814,11 +846,12 @@ impl<T: RpcTransport> Gateway<T> {
                 _ => return coded(400, "BAD_RPC_REQUEST", "timeoutMs out of range"),
             },
         };
-        let preferred_raw = body
-            .get("preferredProviderNodeId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(provider_node_id);
+        let preferred_raw = match body.get("preferredProviderNodeId") {
+            None | Some(Value::Null) => provider_node_id,
+            Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+            Some(Value::String(_)) => provider_node_id,
+            Some(_) => return coded(400, "BAD_RPC_REQUEST", "invalid provider node id"),
+        };
         let preferred = if preferred_raw.trim().is_empty() {
             None
         } else {
@@ -960,8 +993,13 @@ impl<T: RpcTransport> Gateway<T> {
 
     /// `POST /rpc/payload`: only the attestation and commit encoders are public.
     pub fn handle_payload(&self, body: &Value, encoder: &dyn PayloadEncoder) -> GatewayReply {
-        let params = body.get("params");
-        let Some(kind) = params.and_then(|p| p.get("type")).and_then(Value::as_str) else {
+        let Some(params) = body.get("params") else {
+            return coded(400, "BAD_PAYLOAD_REQUEST", "Missing or invalid params.type");
+        };
+        if json_exceeds_bytes(params, MAX_PARAMS_BYTES) {
+            return coded(400, "BAD_PAYLOAD_REQUEST", "Payload params too large");
+        }
+        let Some(kind) = params.get("type").and_then(Value::as_str) else {
             return coded(400, "BAD_PAYLOAD_REQUEST", "Missing or invalid params.type");
         };
         let canonical = match normalize_method(kind).as_str() {
@@ -975,13 +1013,12 @@ impl<T: RpcTransport> Gateway<T> {
                 )
             }
         };
-        match params.map(|p| encoder.encode(canonical, p)) {
-            Some(Ok(payload)) => GatewayReply {
+        match encoder.encode(canonical, params) {
+            Ok(payload) => GatewayReply {
                 status: 200,
                 body: json!({"payload": payload}),
             },
-            Some(Err(e)) => plain(400, &clean(&e)),
-            None => coded(400, "BAD_PAYLOAD_REQUEST", "Missing or invalid params.type"),
+            Err(e) => plain(400, &clean(&e)),
         }
     }
 }

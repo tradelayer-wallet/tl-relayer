@@ -369,7 +369,8 @@ impl<S: RegistryStore, C: Clock> Registry<S, C> {
         opts: &RegisterOpts,
     ) -> Result<RegisterOutcome> {
         let owner = ctx.require(Capability::Register)?.clone();
-        self.commit(|env, st| apply_register(env, st, &owner, acct, opts))
+        let is_admin = ctx.has(Capability::Admin);
+        self.commit(|env, st| apply_register(env, st, &owner, is_admin, acct, opts))
     }
 
     /// Register a batch (bounded). Per-account failures are reported in the
@@ -381,13 +382,14 @@ impl<S: RegistryStore, C: Clock> Registry<S, C> {
         opts: &RegisterOpts,
     ) -> Result<BatchSummary> {
         let owner = ctx.require(Capability::Register)?.clone();
+        let is_admin = ctx.has(Capability::Admin);
         if accounts.len() > self.limits.max_batch {
             return Err(Error::TooMany {
                 what: "accounts",
                 max: self.limits.max_batch,
             });
         }
-        self.commit(|env, st| Ok(apply_batch(env, st, &owner, accounts, opts)))
+        self.commit(|env, st| Ok(apply_batch(env, st, &owner, is_admin, accounts, opts)))
     }
 
     /// Remove an entry: its owner or an administrator.
@@ -462,20 +464,47 @@ impl<S: RegistryStore, C: Clock> Registry<S, C> {
         ctx.require(Capability::WriteSnapshot)?;
         let address = canon(self.network, address);
         let src = scan_source_node_id.and_then(sanitize_node_id);
-        self.commit(|env, st| {
-            if balances.len() > env.limits.max_tokens {
-                return Err(Error::TooMany {
-                    what: "token balances",
-                    max: env.limits.max_tokens,
-                });
+        let mut validated = Vec::with_capacity(balances.len().min(self.limits.max_tokens));
+        if balances.len() > self.limits.max_tokens {
+            return Err(Error::TooMany {
+                what: "token balances",
+                max: self.limits.max_tokens,
+            });
+        }
+        for b in balances {
+            let pid = b.property_id.trim().to_string();
+            if pid.is_empty()
+                || pid.len() > 32
+                || pid.bytes().any(|c| c.is_ascii_control() || !c.is_ascii())
+            {
+                return Err(Error::InvalidField("propertyId"));
             }
+            let dec = |s: &str, field: &'static str| {
+                persist::decimal_text(&Value::String(s.to_string()))
+                    .ok_or(Error::InvalidField(field))
+            };
+            validated.push(TokenBalance {
+                property_id: pid,
+                ticker: b
+                    .ticker
+                    .map(|t| clip_text(&t, 64))
+                    .filter(|t| !t.is_empty()),
+                amount: dec(&b.amount, "amount")?,
+                available: dec(&b.available, "available")?,
+                reserved: dec(&b.reserved, "reserved")?,
+                margin: dec(&b.margin, "margin")?,
+                vesting: dec(&b.vesting, "vesting")?,
+                channel: dec(&b.channel, "channel")?,
+            });
+        }
+        self.commit(|env, st| {
             let e = st.entries.get_mut(&address).ok_or(Error::NotFound)?;
             e.last_seen_at = env.now;
             e.token_snapshot = Some(TokenSnapshot {
                 updated_at: env.now,
                 scanned_height,
                 scan_source_node_id: src.or_else(|| e.scan_source_node_id.clone()),
-                balances,
+                balances: validated,
             });
             Ok(())
         })
@@ -487,15 +516,27 @@ impl<S: RegistryStore, C: Clock> Registry<S, C> {
         &mut self,
         ctx: &AuthContext,
         method: &str,
-        snap: MethodSnapshot,
+        mut snap: MethodSnapshot,
     ) -> Result<bool> {
         ctx.require(Capability::WriteSnapshot)?;
         let method = method.trim().to_ascii_lowercase();
-        if method.is_empty() || method.len() > 64 {
+        if method.is_empty()
+            || method.len() > 64
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return Err(Error::InvalidField("method"));
         }
         self.commit(|env, st| {
-            if snap.payload.to_string().len() > env.limits.max_payload_bytes {
+            if crate::rpc::json_exceeds_bytes(&snap.payload, env.limits.max_payload_bytes) {
+                return Ok(false);
+            }
+            if snap
+                .summary
+                .as_ref()
+                .is_some_and(|s| crate::rpc::json_exceeds_bytes(s, env.limits.max_payload_bytes))
+            {
                 return Ok(false);
             }
             if !st.trade_layer.contains_key(&method)
@@ -506,6 +547,16 @@ impl<S: RegistryStore, C: Clock> Registry<S, C> {
                     max: env.limits.max_methods,
                 });
             }
+            let clip_opt = |o: Option<String>| {
+                o.map(|s| clip_text(&s, env.limits.max_text))
+                    .filter(|s| !s.is_empty())
+            };
+            snap.route = clip_opt(snap.route);
+            snap.address = clip_opt(snap.address);
+            snap.provider_node_id = snap.provider_node_id.as_deref().and_then(sanitize_node_id);
+            snap.network = clip_opt(snap.network);
+            snap.source_endpoint = clip_opt(snap.source_endpoint);
+            snap.summary = snap.summary.filter(Value::is_object);
             st.trade_layer_updated_at = Some(env.now);
             st.trade_layer.insert(method, snap);
             Ok(true)
@@ -672,7 +723,7 @@ impl<S: RegistryStore, C: Clock> Registry<S, C> {
         self.commit(|env, st| {
             let mut sum = BatchSummary::default();
             for chunk in accounts.chunks(env.limits.max_batch.max(1)) {
-                let part = apply_batch(env, st, &owner, chunk, &opts);
+                let part = apply_batch(env, st, &owner, true, chunk, &opts);
                 sum.imported += part.imported;
                 sum.refreshed += part.refreshed;
                 sum.skipped += part.skipped;
@@ -722,6 +773,7 @@ fn apply_register(
     env: &Env,
     st: &mut State,
     owner: &Principal,
+    is_admin: bool,
     acct: &Account,
     opts: &RegisterOpts,
 ) -> Result<RegisterOutcome> {
@@ -742,6 +794,14 @@ fn apply_register(
     if let Some(e) = st.entries.get_mut(&key) {
         if e.pubkey != pk_hex {
             return Err(Error::PubkeyConflict);
+        }
+        // Only the entry owner or an administrator may mutate metadata on an
+        // existing entry; another principal gets an idempotent no-op.
+        if !is_admin && e.owner.as_ref() != Some(owner) {
+            return Ok(RegisterOutcome {
+                address: key,
+                created: false,
+            });
         }
         e.last_seen_at = env.now;
         if let Some(s) = source {
@@ -819,6 +879,7 @@ fn apply_batch(
     env: &Env,
     st: &mut State,
     owner: &Principal,
+    is_admin: bool,
     accounts: &[Account],
     opts: &RegisterOpts,
 ) -> BatchSummary {
@@ -840,7 +901,8 @@ fn apply_batch(
             });
             continue;
         }
-        if !seen.insert((addr.clone(), pk.to_ascii_lowercase())) {
+        let dedup_addr = canon(env.network, &addr);
+        if !seen.insert((dedup_addr, pk.to_ascii_lowercase())) {
             sum.skipped += 1;
             sum.results.push(BatchResult {
                 address: addr,
@@ -853,11 +915,10 @@ fn apply_batch(
             });
             continue;
         }
-        // Each account is atomic: a failure leaves no partial entry behind.
-        let mut scratch = st.clone();
-        match apply_register(env, &mut scratch, owner, a, opts) {
+        // `apply_register` validates all preconditions before mutating `st`, so
+        // an error leaves `st` unchanged without cloning the entire registry.
+        match apply_register(env, st, owner, is_admin, a, opts) {
             Ok(o) => {
-                *st = scratch;
                 if o.created {
                     sum.imported += 1;
                 } else {
@@ -942,9 +1003,9 @@ fn apply_utxo_snapshot(env: &Env, st: &mut State, input: SnapshotInput) -> Resul
     e.last_seen_at = env.now;
     e.scan_state = Some(input.scan_state.or(e.scan_state).unwrap_or(ScanState::Live));
     e.last_scanned_at = Some(env.now);
-    if input.scanned_height.is_some() {
-        e.last_scanned_height = input.scanned_height;
-        e.last_snapshot_height = input.scanned_height;
+    if let Some(h) = input.scanned_height {
+        e.last_scanned_height = Some(e.last_scanned_height.map_or(h, |old| old.max(h)));
+        e.last_snapshot_height = Some(h);
     }
     if input.first_funding_height.is_some() {
         e.first_funding_height = input.first_funding_height;
